@@ -1,139 +1,91 @@
-# PinNode 架构
+# PinNode 系统架构
 
-## 组件关系
+## 1. 总体结构
 
-```text
-管理员浏览器
-    │ 管理员会话 Cookie + CSRF + 受管配置
-    ▼
-PinNode server ── 加密保存并按 PIN 选择的 OAuth/API 凭据 ── Tailscale API
-    │                                      │
-    │ 一次性 auth key + 会话令牌           │ 验证设备、启用/撤销路由、删除设备
-    ▼                                      ▼
-Android App ── Tailscale Go backend ── WireGuard / DERP / control
-    │                    │
-    │                    └─ netstack TCP/UDP forwarding binder
-    │
-    ├─ default：使用上游默认网络选择
-    └─ cellular：控制面/非 LAN 走移动数据，指定 LAN 前缀走 Wi-Fi
+PinNode 由三部分组成：**管理员浏览器（Web Console）**、**PinNode Server（控制面）** 与 **PinNode Android（受管节点数据面）**。长期 Tailscale OAuth/API 凭据只留在服务端，手机端通过一次性 6 位 PIN 完成入网与授权。
+
+```mermaid
+flowchart TB
+    Admin["管理员浏览器<br/>Cookie + CSRF + 同源校验"] -->|"配置下发 / Console / SSE 日志"| Server["PinNode Server (Go + SQLite)"]
+    Server <-->|"OAuth / API (AES-256-GCM 加密存储)"| TS["Tailscale API<br/>设备校验 / 路由启用 / 删机"]
+    Phone["PinNode Android<br/>Tailscale Go + VpnService"] <-->|"1. PIN 兑换 + revisioned sync"| Server
+    Phone <-->|"2. WireGuard / DERP / Control"| TS
+    Phone -->|"3a. default: 跟随系统选网"| OSNet["OS 默认网络"]
+    Phone -->|"3b. cellular: 控制面/非 LAN 走蜂窝, wifiRoutes 走 Wi-Fi"| DualNet["双网络 Socket Binder"]
 ```
 
-PinNode 与官方应用使用不同包名和 Android 数据目录。它复用 Tailscale backend 和
-LocalAPI 数据面，但用服务端受管单屏 UI 取代本地账号登录和配置页面。
+PinNode Android 使用独立包名（`com.lsy223622.pinnode`）和独立数据目录，与官方 Tailscale 客户端完全隔离；它复用 Tailscale Go backend 与 LocalAPI 数据面，同时用服务端受管的单屏 UI 取代本地账号登录与复杂配置页。
 
-## 管理配置
+---
 
-`POST /v1/pairing-codes` 把规范化配置、选定的 Tailscale 凭据 ID 与一次性六位 PIN
-绑定。PIN 记录不包含 access token 明文或 auth key。主要映射如下：
+## 2. 节点供应与生命周期状态机
 
-| 配置 | Android/Go 行为 |
+```mermaid
+flowchart LR
+    P1["1. 生成 6 位 PIN<br/>(5m 过期, 单次有效)"] --> P2["2. 兑换 PIN (幂等)<br/>校验能力门槛"]
+    P2 --> P3["3. 签发一次性 Auth Key<br/>(10m, 非临时, 带受管 Tag)"]
+    P3 --> P4["4. 节点入网<br/>(随机 provisioning hostname)"]
+    P4 --> P5["5. 绑定精确 Node ID<br/>(唯一约束 + IP/路由启用)"]
+    P5 --> P6["6. 运行期 Revisioned Sync<br/>(热更新配置 / 续期租约)"]
+    P6 --> P7["7. 退出与清理<br/>(撤路由 → 删设备 → 撤 Key)"]
+```
+
+### 核心设计约束
+- **先验能力，再发 Key**：创建会话前服务端先将 `SessionConfig` 编译为规范化路由与能力门槛；客户端缺少必要能力时直接拒绝，**不会**消耗 PIN 或向 Tailscale 申请 auth key。
+- **精确 Node ID 绑定**：每个会话生成不可预测的 `provisioningHostname`。设备上线后，服务端核对创建时间、主机名、预期 tag 与 `isEphemeral=false`，再以数据库唯一约束绑定 `nodeId`。此后的路由修改、撤销和删机全部围绕精确 `nodeId` 进行，不按主机名或 tag 模糊匹配。
+- **幂等重放**：`POST /v1/sessions` 强制要求 `Idempotency-Key`。auth key 创建成功后，服务端在单个 SQLite 事务内同时完成 PIN 消费、会话落库和加密重放响应写入；客户端网络超时重试同一键时直接返回原响应，设备绑定完成后清理重放密文。
+
+---
+
+## 3. 配置映射与路由隔离
+
+`POST /v1/pairing-codes` 与 `PATCH /v1/sessions/{sessionId}/config` 共用同一套规范化与策略编译逻辑：
+
+| 配置项 | Android / Go 端行为 |
 | --- | --- |
-| `networkMode=default` | eligible 网络中优先非计费网络，随后使用其他有 DNS/Internet 的网络 |
-| `networkMode=cellular` | Tailscale control、DERP、endpoint 和非 LAN 转发固定选移动数据 |
-| `acceptRoutes` / `acceptDNS` | `RouteAll` / `CorpDNS` |
-| `tailscaleIp` | 节点加入后由服务端通过 Tailscale API 设置 IPv4 |
-| `useExitNode`、ID/IP/`auto:any` | `ExitNodeID`、`ExitNodeIP`、`AutoExitNode` |
-| `subnetRouter` + 自动/显式 CIDR | `AdvertiseRoutes` 和服务端 enabled routes |
-| `autoGatewayRoute` | 当前 Wi-Fi IPv4 网关 `/32` |
-| `autoWiFiSubnetRoute` | 当前 Wi-Fi IPv4 接口的规范网络前缀 |
-| `advertiseExitNode` | 增加 `0.0.0.0/0` 和 `::/0` |
-| Shields、Hostname、SSH/Web 等 | 对应当前 Android backend 的 LocalAPI prefs |
-| `exitPolicy` | 时间、网络变化和应用关闭触发的退出条件 |
+| `networkMode=default` | 优先使用非计费且具备 Internet/DNS 的网络，其次回退到其他可用网络。 |
+| `networkMode=cellular` | Tailscale 控制面、DERP、endpoint 与非 LAN 转发绑定到移动数据；`wifiRoutes` 走 Wi-Fi。 |
+| `acceptRoutes` / `acceptDNS` | 映射为 Tailscale `RouteAll` / `CorpDNS`。 |
+| `tailscaleIp` | 绑定成功后由服务端调用 Tailscale API 设置节点 IPv4（`100.64.0.0/10`）。 |
+| `useExitNode` | 映射为 `ExitNodeID`、`ExitNodeIP` 或 `AutoExitNode`（`auto:any`）。 |
+| `subnetRouter` + CIDR | 客户端通过 `AdvertiseRoutes` 广告，服务端按精确 `nodeId` 启用设备路由。 |
+| `autoGatewayRoute` | 自动将当前 Wi-Fi IPv4 网关加入为 `/32`（与 `autoWiFiSubnetRoute` 互斥）。 |
+| `autoWiFiSubnetRoute` | 自动计算并加入当前 Wi-Fi 接口所在的规范 IPv4 子网。 |
+| `advertiseExitNode` | 增加 `0.0.0.0/0` 与 `::/0` 到 `routes`。 |
+| `exitPolicy` | 时间（配置/登录后时长、绝对时间）、网络变化、应用关闭（`onAppClose`）退出条件。 |
 
-`routes` 是广告并由服务端启用的完整列表；`wifiRoutes` 只包含需要绑定到 Wi-Fi 的
-LAN 前缀。Exit Node 默认路由不进入 `wifiRoutes`。自动网关和自动整个 Wi-Fi 子网
-互斥，避免无意同时扩大范围。
+- **`routes` 与 `wifiRoutes` 分离**：`routes` 是交给 Tailscale 广告并启用的完整集合；`wifiRoutes` 仅包含需要走现场 Wi-Fi 的 LAN 前缀。Exit Node 的默认路由（`0.0.0.0/0`、`::/0`）**绝不**进入 `wifiRoutes`，防止无外网 Wi-Fi 劫持默认出口。
+- **快速模板**：救援连接、子网路由、Exit Node、普通节点只是管理端表单预设，底层全部走同一状态机。
 
-快速模板只是这些字段的预设：救援、子网路由、代理节点和普通节点都走同一供应与
-清理状态机。
+---
 
-## 登录与持久状态
+## 4. 双网络 Socket 绑定（Android + `netstack`）
 
-服务端首次启动时只允许创建一个管理员账号；默认注册来源必须是 loopback。密码以
-Argon2id 加盐哈希保存，登录前必须完成短时、按来源绑定且一次性消费的 SHA-256 PoW，
-同时还有来源/账号限速和持久化递增退避。登录成功后只在 HttpOnly、Secure（HTTPS）、
-SameSite=Strict Cookie 中保存随机会话令牌，数据库只保存摘要；写接口另行校验 CSRF token。
+`RescueNetworkController` 同时监听非 VPN 的 Wi-Fi 与移动数据网络。Wi-Fi 只需具备带网关的默认路由、**不要求** `NET_CAPABILITY_VALIDATED`，因此断了外网的现场 Wi-Fi 依然可用。
 
-首次启动生成 32 字节实例根密钥并保存在独立 `pinnode.secret` 文件；数据库旁的该文件一旦存在
-即为权威密钥来源，残留的密钥环境变量不会覆盖它，文件损坏时服务端拒绝启动。只有数据库旁
-尚无密钥文件的首次部署才可由 `PINNODE_INSTANCE_KEY` 等环境配置注入。HKDF-SHA-256 为
-AES-256-GCM 凭据加密和 PIN HMAC 派生不同子密钥。命名后的 Tailscale OAuth client 或 API access token 以密文保存在 SQLite，
-浏览器只能看到凭据 ID、类型、名称和使用时间。OAuth client ID/secret 用来自动获取并
-缓存短期 access token；临近过期时重新交换。生成 PIN 时选定的凭据 ID 会继续写入
-Session，保证供应、设备校验、路由操作和清理使用同一凭据。
+在 `cellular` 模式下：
+1. **控制面隔离**：Tailscale control / DERP / peer endpoint 仅暴露移动数据接口。
+2. **转发面逐 Socket 绑定**：`third_party/tailscale/wgengine/netstack/netstack.go` 中的 `ForwardSocketBinder` 钩子在每次 TCP/UDP 转发前回调 Android：先执行 `VpnService.protect()` 防止流量回环进 TUN，再按目标地址是否命中 `wifiRoutes` 调用 `Network.bindSocket()` 绑定到 Wi-Fi 或移动数据。
+3. **Fail-Closed**：要求的物理网络缺失时直接返回错误并关闭转发，**绝不**静默回落到另一张网卡。Wi-Fi 临时断开默认保留会话与路由配置，恢复后自动继续（除非 `exitPolicy` 明确要求退出）。
 
-```text
-PIN issued → validated → one-time key issued → PIN/session/replay committed atomically
-    → persistent node joined → creation/name/tag verified → unique node binding
-    → optional Tailscale IPv4 assignment → exact routes enabled → revisioned sync
-    → optional onAppClose lease active
-    → explicit/policy/optional sync timeout → routes withdrawn → device deleted
-```
+---
 
-auth key 有效期十分钟、`reusable=false`、`preauthorized=true`；加入后的节点必须是
-`ephemeral=false`。服务端把 auth key ID、唯一 provisioning hostname、node ID、令牌
-摘要、配置和完整状态保存在 SQLite；auth key 明文不入库。Android 在登录前先把会话和
-原服务器 URL 写入加密 SharedPreferences，绑定成功后转为 active。普通进程重建会恢复
-网络模式、路由和退出定时器，并在已有 VPN 权限时重新请求 VPN service。
+## 5. 持久状态、租约与故障恢复
 
-时间退出支持：配置发布后时长、登录后时长和固定 RFC3339 时间，多个条件取最早者。
-网络退出支持任意变化、Wi-Fi 丢失或移动数据丢失。所有活动会话按服务端下发间隔同步
-配置 revision；仅 `onAppClose` 会话同时续期默认五分钟的清理租约。普通长期会话没有
-`syncDeadline`，但仍通过同一接口接收会话中配置更新。停止接口和服务端清理均按数据库
-唯一绑定的精确 node ID 操作；hostname 只用于首次供应挑战，不用于后续模糊选择。
+### 服务端（SQLite WAL + Reaper）
+- **实例根密钥**：首次启动生成 32 字节 `pinnode.secret`（一旦存在即作为权威来源），通过 HKDF-SHA-256 分别派生 AES-256-GCM 凭据加密密钥与 PIN HMAC 密钥。
+- **清理状态机与 Fencing**：服务端清理持久化 `cleanup_generation`、`cleanup_lease_until` 与 `cleanup_after`。`stop`、到期和 reaper（每 30 秒扫描）均通过原子租约抢占清理权；只有当前有效 generation 的持有人才能落盘终态，防止迟到 worker 覆盖状态。
+- **部分失败继续尝试**：清理按“撤路由 → 删设备 → 撤 auth key”顺序执行，资源已不存在视为幂等成功；某一阶段失败会继续尝试安全可行的后续阶段，并交由 reaper 指数/周期重试。
 
-应用关闭策略需要兼容两类 Android 行为：
+### Android 端（加密持久化 + 生命周期兜底）
+- 登录前先将会话与服务器地址写入 `EncryptedSharedPreferences`，绑定成功后转为 `active`。
+- 明确停止或触发退出策略时，先同步落盘 `pending cleanup`，再清空本地活跃状态并异步重试远端 `/stop`；只有收到 `stopped` 或 `already-stopped` 才清除待办（收到 `202 cleaning` 则保留待办继续跟踪）。
+- **应对 OEM 强杀**：若系统强杀进程未触发生命周期回调，VPN 会随进程断开；启用 `onAppClose` 的会话在下次启动时禁止恢复并直接转为清理待办，同时服务端默认 5 分钟的 `PINNODE_SYNC_LEASE_TTL` 到期后也会自动回收节点。
 
-1. 正常投递 Activity/Service 生命周期回调时，PinNode 先持久化退出态，再做本地注销；
-2. OEM 直接强杀时没有回调，VPN 随进程立即断开。该策略的加密会话在下一次进程启动
-   时绝不恢复，并转换为待清理记录，补做 logout、路由撤销和设备删除。
+---
 
-## 管理员可观测性
+## 6. 管理员可观测性与构建变体
 
-管理页面的配置、Console 状态和实时日志是三个同级视图。Console 只查询数据库中尚未
-`stopped` 的会话，不受历史会话查询的数量上限影响；读取 Tailscale 节点状态使用带五秒
-超时的短 TTL 快照，控制面暂时不可用时降级为 `Unknown`，不会阻塞整个页面响应。健康
-统计同时返回所有状态和 `attention`，后者等于活动会话中所有非 `Healthy` 状态。
-
-服务端状态事件和日志事件使用各自最多 2048 项的进程内环形缓冲，并共享递增事件序列；
-日志不写入 SQLite。管理员 SSE 在建立后仍会周期性检查管理员 session，session 被登出或
-删除时发送 `auth-expired` 并关闭连接。客户端日志在 Android 和服务端各脱敏一次，且每条
-待上传日志绑定原 session；session 结束时未上传的条目丢弃，不能改绑给新 session。
-
-## Android 网络选择
-
-`RescueNetworkController` 同时观察非 VPN Wi-Fi 和移动网络。Wi-Fi 只要求存在带网关
-的默认路由，不要求 `VALIDATED`，因此无 WAN 的家庭 Wi-Fi 仍可作为 LAN 出口。
-
-cellular 模式下：
-
-- control/DERP/endpoint 只暴露移动数据接口；
-- netstack 目标命中 `wifiRoutes` 时逐 socket `protect` 后绑定 Wi-Fi；
-- 其他转发 socket 绑定移动数据；
-- 移动数据缺失或 LAN 对应 Wi-Fi 缺失时 fail closed，不回退到另一条线路；
-- Wi-Fi 丢失默认保持会话和路由，恢复后自动继续，除非退出策略明确要求退出。
-
-default 模式不强制目的地绑定，保留上游默认网络选择。当前选择器对有 DNS 的 eligible
-非 VPN 网络优先 `NOT_METERED`，随后回退到其他 Internet 网络。
-
-## 固定服务器构建
-
-Gradle 从被忽略的 `android/local.properties` 读取 `pinnode.serverUrl`、
-`pinnode.serverName` 和 `pinnode.serverLocked`。locked 构建要求 URL 和名称同时
-存在；运行时只显示名称且禁用编辑。URL 是 APK 内部配置而不是秘密，服务器仍必须
-执行认证、TLS 和最小权限控制。
-
-## 路由批准与部署
-
-路由可用需要节点广告、管理员批准/auto-approval、控制面下发和客户端接受四个条件。
-服务端使用设备 routes API 启用该会话的精确列表。Debug 构建使用
-`tag:pinnode-test`，正式构建使用 `tag:pinnode`。生产 tailnet 应用精确 autoApprovers
-或等价审批策略，不能用宽泛私网段授权替代。
-
-SQLite 持久保存全部历史会话和清理重试状态，服务端重启后 reaper 会继续处理过期、
-心跳超时和 `cleanup_failed` 会话。当前数据库适用于单服务实例；多实例需要共享事务
-数据库及共享限流。
-
-为减少后续同步 Tailscale Android 上游时的冲突，未删除上游入口实现：
-`ShareActivity` 和 `QuickToggleService` 在 manifest 中禁用，`IPNReceiver` 设为
-`exported=false`、只保留应用内部通知动作。受管界面不会暴露这些入口。
+- **Console 与日志**：Console 只查非 `stopped` 活动会话，对 Tailscale 节点状态做 5 秒短缓存与超时降级（故障时标为 `Unknown` 而非阻塞页面）。状态事件与日志事件各自拥有 2048 条内存环形缓冲，支持 SSE `Last-Event-ID` 续传；管理员登出或会话过期时服务端主动推送 `auth-expired` 并关闭连接。客户端日志在上传前和服务端入环前分别脱敏，且严格绑定所属会话。
+- **固定服务器构建**：通过 `android/local.properties` 配置 `pinnode.serverUrl`、`pinnode.serverName` 与 `pinnode.serverLocked=true` 可编译固定服务器 APK（包名追加 `.custom`）。URL 仅作构建期界面锁定，**不是机密信息**，访问边界仍完全依赖服务端认证与 HTTPS。
+- **上游入口隔离**：为降低同步 Tailscale Android 上游的合并冲突，`ShareActivity` 与 `QuickToggleService` 在 manifest 中禁用，`IPNReceiver` 设为 `exported=false` 仅保留内部通知动作。

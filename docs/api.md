@@ -176,6 +176,8 @@ pairing code 请求中的 `config` 是对安全默认值的部分覆盖；服务
   "features": [
     "idempotent-session-start-v1",
     "revisioned-session-config-v1",
+    "admin-session-control-v1",
+    "session-config-update-v1",
     "session-sync-v1",
     "client-state-report-v1",
     "client-logs-v1",
@@ -236,7 +238,7 @@ pairing code 请求中的 `config` 是对安全默认值的部分覆盖；服务
 {"name":"长期 OAuth","type":"oauth_client","clientId":"...","clientSecret":"..."}
 ```
 
-OAuth 交换会显式请求 `auth_keys devices:core devices:routes` scope 和当前构建的受管设备 tag；服务端检查 token 响应的 scope，并用列出 auth keys 做无副作用的凭据/tailnet 探测。成功为 `201`，响应是单个凭据元数据对象。
+OAuth token 交换会显式请求 `auth_keys devices:core devices:routes` scope（受管设备 tag 则在创建 auth key 时指定，并受 OAuth client 权限与 tailnet `tagOwners` 策略约束）；服务端检查 token 响应的 scope，并用列出 auth keys 做无副作用的凭据/tailnet 探测。成功为 `201`，响应是单个凭据元数据对象。
 
 `PUT /v1/tailscale-credentials/{credentialId}` 使用相同的完整请求体轮换已有凭据。
 需要管理员 Cookie、CSRF、同源验证和 HTTPS（仅服务端 loopback 可用 HTTP）。新凭据必须
@@ -447,7 +449,7 @@ Android 客户端在本地保留最多 200 条或约 256 KiB 的待上传日志�
 | --- | --- |
 | 通用协议 | `route_not_found`, `method_not_allowed`, `content_type_invalid`, `json_invalid`, `rate_limited`, `limit_invalid` |
 | 管理认证 | `pow_unavailable`, `pow_invalid`, `auth_state_failed`, `admin_setup_forbidden`, `admin_username_invalid`, `admin_password_invalid`, `admin_already_initialized`, `admin_setup_failed`, `admin_session_create_failed`, `admin_credentials_invalid`, `admin_login_limited`, `admin_login_failed`, `admin_auth_required`, `admin_auth_failed`, `csrf_invalid`, `origin_invalid`, `secure_transport_required` |
-| Tailscale 凭据 | `credential_required`, `credential_unavailable`, `credential_name_invalid`, `credential_type_unsupported`, `credential_list_failed`, `credential_save_failed`, `api_token_invalid`, `oauth_client_invalid`, `oauth_scope_invalid`, `credential_name_conflict`, `tailscale_permission_denied`, `tailscale_rate_limited`, `tailscale_unavailable` |
+| Tailscale 凭据 | `credential_required`, `credential_unavailable`, `credential_not_found`, `credential_read_failed`, `credential_name_invalid`, `credential_type_unsupported`, `credential_list_failed`, `credential_save_failed`, `api_token_invalid`, `oauth_client_invalid`, `oauth_scope_invalid`, `credential_name_conflict`, `tailscale_permission_denied`, `tailscale_rate_limited`, `tailscale_unavailable` |
 | pairing code | `pairing_code_format_invalid`, `pairing_code_invalid`, `pairing_code_read_failed`, `pairing_code_create_failed` |
 | 管理监控 | `console_read_failed`, `stream_unsupported` |
 | 会话创建 | `idempotency_key_invalid`, `idempotency_key_conflict`, `session_config_invalid`, `session_config_expired`, `wifi_gateway_required`, `wifi_subnet_required`, `gateway_route_invalid`, `wifi_subnet_route_invalid`, `client_capability_missing`, `session_create_failed`, `session_replay_failed` |
@@ -459,7 +461,7 @@ Android 客户端在本地保留最多 200 条或约 256 KiB 的待上传日志�
 
 | 方法 | 路径 | 用途 |
 | --- | --- | --- |
-| `POST` | `/api/v2/oauth/token` | 用 client credentials、显式 scope 和 tag 换 access token |
+| `POST` | `/api/v2/oauth/token` | 用 client credentials 和显式 scope 换 access token |
 | `GET` | `/api/v2/tailnet/{tailnet}/keys` | 无副作用凭据探测 |
 | `POST` | `/api/v2/tailnet/{tailnet}/keys` | 创建一次性、持久、预授权、带受管 tag 的 auth key |
 | `DELETE` | `/api/v2/tailnet/{tailnet}/keys/{keyId}` | 撤销 auth key |
