@@ -190,7 +190,7 @@ class RescueNetworkController(private val connectivityManager: ConnectivityManag
   fun stop() {
     lock.withLock {
       if (callbackRegistered) {
-        connectivityManager.unregisterNetworkCallback(callback)
+        runCatching { connectivityManager.unregisterNetworkCallback(callback) }
         callbackRegistered = false
       }
       releaseCellularRequestLocked()
@@ -441,7 +441,7 @@ class RescueNetworkController(private val connectivityManager: ConnectivityManag
 
   private fun releaseCellularRequestLocked() {
     if (cellularRequestRegistered) {
-      connectivityManager.unregisterNetworkCallback(cellularRequestCallback)
+      runCatching { connectivityManager.unregisterNetworkCallback(cellularRequestCallback) }
       cellularRequestRegistered = false
     }
     requestedCellularNetwork = null

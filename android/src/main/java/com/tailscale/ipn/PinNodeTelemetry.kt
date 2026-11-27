@@ -72,7 +72,7 @@ internal class ClientLogBuffer(
   fun snapshot(sessionId: String, limit: Int): List<BufferedClientLog> {
     if (limit <= 0) return emptyList()
     synchronized(lock) {
-      return entries.filter { it.sessionId == sessionId }.takeLast(limit)
+      return entries.filter { it.sessionId == sessionId }.take(limit)
     }
   }
 

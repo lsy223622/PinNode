@@ -551,24 +551,26 @@ class RescueSessionManager(private val app: App) {
           }
           TSLog.e(TAG, "启动临时会话失败: ${error::class.simpleName}")
           val cleanupPersisted = pending?.let { persistPendingCleanup(it) } ?: true
-          runCatching { clearManagedNode() }
-              .onFailure { cleanupError ->
-                TSLog.e(TAG, "清理临时 Tailscale 节点失败: ${cleanupError::class.simpleName}")
-              }
-          app.setRescueRoutes(null)
-          app.setRescueMode(false)
-          app.stopVPN()
-          activeSession = null
-          stopSessionStateMonitor()
-          _sessionState.value = RescueSessionState()
-          if (cleanupPersisted) clearPersistedSession()
-          pending?.let { session ->
-            runCatching { stopRemote(session) }
-                .onSuccess {
-                  clearPendingCleanup(session.id)
-                  clearPersistedSession()
+          kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+            runCatching { clearManagedNode() }
+                .onFailure { cleanupError ->
+                  TSLog.e(TAG, "清理临时 Tailscale 节点失败: ${cleanupError::class.simpleName}")
                 }
-                .onFailure { persistPendingCleanup(session) }
+            app.setRescueRoutes(null)
+            app.setRescueMode(false)
+            app.stopVPN()
+            activeSession = null
+            stopSessionStateMonitor()
+            _sessionState.value = RescueSessionState()
+            if (cleanupPersisted) clearPersistedSession()
+            pending?.let { session ->
+              runCatching { stopRemote(session) }
+                  .onSuccess {
+                    clearPendingCleanup(session.id)
+                    clearPersistedSession()
+                  }
+                  .onFailure { persistPendingCleanup(session) }
+            }
           }
           Result.failure(error)
         }
@@ -619,36 +621,19 @@ class RescueSessionManager(private val app: App) {
             .onFailure { TSLog.e(TAG, "生命周期退出时停用本地救援网络失败: ${it::class.simpleName}") }
         _sessionState.value = RescueSessionState()
         if (persisted) {
-          app.applicationScope.launch { retryPendingCleanup() }
+          app.applicationScope.launch {
+            if (session != null) {
+              mutex.withLock {
+                if (activeSession == null) {
+                  runCatching { clearManagedNode() }
+                      .onFailure { TSLog.e(TAG, "生命周期退出时注销本地节点失败: ${it::class.simpleName}") }
+                }
+              }
+            }
+            retryPendingCleanup()
+          }
         }
       }
-
-  suspend fun exitForAppClose() {
-    mutex.withLock {
-      val session = activeSession ?: loadPersistedActiveSession() ?: return@withLock
-      if (!session.config.exitPolicy.onAppClose) return@withLock
-
-      if (!persistPendingCleanup(session)) {
-        TSLog.e(TAG, "应用关闭退出意图持久化失败，保留 active session 记录")
-        return@withLock
-      }
-      finishClientTelemetry(session)
-      activeSession = null
-      timedExitJob?.cancel()
-      timedExitJob = null
-      syncJob?.cancel()
-      syncJob = null
-      clearPersistedSession()
-      app.setRescueRoutes(null)
-      app.setRescueMode(false)
-      stopSessionStateMonitor()
-      _sessionState.value = RescueSessionState()
-
-      runCatching { clearManagedNode() }
-          .onFailure { TSLog.e(TAG, "应用关闭时注销本地节点失败: ${it::class.simpleName}") }
-    }
-    app.applicationScope.launch { retryPendingCleanup() }
-  }
 
   private suspend fun stopLocked(): Result<Unit> {
     val session = activeSession ?: loadPersistedActiveSession()
@@ -743,8 +728,12 @@ class RescueSessionManager(private val app: App) {
       app.setRescueMode(false)
       _sessionState.value = RescueSessionState()
       app.applicationScope.launch {
-        runCatching { clearManagedNode() }
-            .onFailure { TSLog.e(TAG, "恢复时注销已关闭会话失败: ${it::class.simpleName}") }
+        mutex.withLock {
+          if (activeSession == null) {
+            runCatching { clearManagedNode() }
+                .onFailure { TSLog.e(TAG, "恢复时注销已关闭会话失败: ${it::class.simpleName}") }
+          }
+        }
       }
       return
     }
@@ -757,7 +746,11 @@ class RescueSessionManager(private val app: App) {
       app.setRescueRoutes(null)
       app.setRescueMode(false)
       app.applicationScope.launch {
-        runCatching { clearManagedNode() }
+        mutex.withLock {
+          if (activeSession == null) {
+            runCatching { clearManagedNode() }
+          }
+        }
         retryPendingCleanup()
       }
       return
@@ -1106,6 +1099,7 @@ class RescueSessionManager(private val app: App) {
               intervalSeconds = response.nextSyncAfterSeconds.coerceIn(15, 300)
               lastSyncError = ""
             } catch (error: Throwable) {
+              if (error is kotlinx.coroutines.CancellationException) throw error
               if (error is PinNodeApiException && error.status in setOf(404, 409, 410)) {
                 app.applicationScope.launch {
                   mutex.withLock {
@@ -1250,7 +1244,9 @@ class RescueSessionManager(private val app: App) {
       throw RescueVpnPermissionException()
     }
     try {
-      if (!result.await()) {
+      val granted =
+          kotlinx.coroutines.withTimeoutOrNull(TimeUnit.SECONDS.toMillis(60)) { result.await() }
+      if (granted != true) {
         throw RescueVpnPermissionException()
       }
     } finally {
@@ -1324,7 +1320,7 @@ class RescueSessionManager(private val app: App) {
           RunWebClient = config.runWebClient
           NoSNAT = config.disableSNAT
           NoStatefulFiltering = config.noStatefulFiltering
-          NetfilterMode = netfilterModeValue(config.netfilterMode)
+          netfilterModeValue(config.netfilterMode)?.let { NetfilterMode = it }
           AppConnector = Ipn.AppConnectorPrefs(config.appConnector)
           PostureChecking = config.postureChecking
           RemoteConfig = config.remoteConfig
@@ -1404,9 +1400,7 @@ class RescueSessionManager(private val app: App) {
           if (T::class == Unit::class) {
             @Suppress("UNCHECKED_CAST") return@withContext Unit as T
           }
-          connection.inputStream.use { stream ->
-            json.decodeFromString<T>(stream.readBytes().toString(StandardCharsets.UTF_8))
-          }
+          connection.inputStream.use { stream -> json.decodeFromString<T>(readBoundedUtf8(stream)) }
         } catch (error: Throwable) {
           debugRequest(
               operation,
@@ -1441,9 +1435,7 @@ class RescueSessionManager(private val app: App) {
           if (T::class == Unit::class) {
             @Suppress("UNCHECKED_CAST") return@withContext Unit as T
           }
-          connection.inputStream.use { stream ->
-            json.decodeFromString<T>(stream.readBytes().toString(StandardCharsets.UTF_8))
-          }
+          connection.inputStream.use { stream -> json.decodeFromString<T>(readBoundedUtf8(stream)) }
         } catch (error: Throwable) {
           debugRequest(
               operation,
@@ -1475,9 +1467,7 @@ class RescueSessionManager(private val app: App) {
           if (status !in 200..299) {
             throw apiException(connection, status)
           }
-          connection.inputStream.use { stream ->
-            json.decodeFromString<T>(stream.readBytes().toString(StandardCharsets.UTF_8))
-          }
+          connection.inputStream.use { stream -> json.decodeFromString<T>(readBoundedUtf8(stream)) }
         } finally {
           connection.disconnect()
         }
@@ -1486,7 +1476,7 @@ class RescueSessionManager(private val app: App) {
   private fun apiException(connection: HttpURLConnection, status: Int): PinNodeApiException {
     val payload =
         connection.errorStream?.use { stream ->
-          val body = stream.readBytes().toString(StandardCharsets.UTF_8)
+          val body = readBoundedUtf8(stream)
           runCatching { json.decodeFromString(ApiErrorEnvelope.serializer(), body) }.getOrNull()
         }
     return PinNodeApiException(
@@ -1534,6 +1524,7 @@ class RescueSessionManager(private val app: App) {
         path == "v1/sessions" -> "start"
         path.endsWith("/device") -> "attach"
         path.endsWith("/sync") -> "sync"
+        path.endsWith("/logs") -> "logs"
         path.endsWith("/stop") -> "stop"
         else -> "unknown"
       }
@@ -1542,7 +1533,9 @@ class RescueSessionManager(private val app: App) {
       TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt)
 
   private fun debugRequest(operation: String, detail: String) {
-    if (BuildConfig.DEBUG) TSLog.d(TAG, "PinNode HTTP operation=$operation $detail")
+    if (BuildConfig.DEBUG && operation != "logs") {
+      TSLog.d(TAG, "PinNode HTTP operation=$operation $detail")
+    }
   }
 
   private fun openConnection(path: String, token: String?, base: String): HttpURLConnection {
@@ -1552,9 +1545,26 @@ class RescueSessionManager(private val app: App) {
         app.currentRescueServerNetwork(url.host)
             ?: throw IOException("没有可用于 PinNode server 的 Network")
     val connection = network.openConnection(url) as HttpURLConnection
+    connection.instanceFollowRedirects = false
     connection.setRequestProperty("Accept", "application/json")
     token?.let { connection.setRequestProperty("Authorization", "Bearer $it") }
     return connection
+  }
+
+  private fun readBoundedUtf8(stream: java.io.InputStream, maxBytes: Int = 1024 * 1024): String {
+    val buffer = ByteArray(4096)
+    val out = java.io.ByteArrayOutputStream()
+    var total = 0
+    while (true) {
+      val read = stream.read(buffer)
+      if (read < 0) break
+      total += read
+      if (total > maxBytes) {
+        throw IOException("PinNode 服务器响应体超过大小限制")
+      }
+      out.write(buffer, 0, read)
+    }
+    return out.toString(StandardCharsets.UTF_8.name())
   }
 
   private fun serverUrlValidationError(value: String): IOException? {
@@ -1581,7 +1591,11 @@ class RescueSessionManager(private val app: App) {
 
   private suspend fun <T> await(call: (((Result<T>) -> Unit) -> Unit)): Result<T> {
     return kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
-      call { result -> continuation.resumeWith(Result.success(result)) }
+      call { result ->
+        if (continuation.isActive) {
+          continuation.resumeWith(Result.success(result))
+        }
+      }
     }
   }
 }

@@ -114,11 +114,7 @@ fun RescueView(onNavigateBack: (() -> Unit)? = null, viewModel: RescueViewModel 
               code = value.filter(Char::isDigit).take(6)
               viewModel.clearMessage()
             },
-            onStart = {
-              val submittedCode = code
-              code = ""
-              viewModel.start(submittedCode)
-            },
+            onStart = { viewModel.start(code) },
         )
       } else {
         RoutingStatusCard(session = session)
@@ -248,7 +244,7 @@ private fun SessionStatusCard(session: RescueSessionState, network: RescueNetwor
       }
   val statusColor =
       when {
-        waitingForWifi -> MaterialTheme.colorScheme.tertiary
+        waitingForWifi || waitingForCellular -> MaterialTheme.colorScheme.tertiary
         routingIssue -> MaterialTheme.colorScheme.error
         active -> MaterialTheme.colorScheme.primary
         else -> MaterialTheme.colorScheme.outline

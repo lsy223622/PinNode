@@ -280,16 +280,27 @@ class App : UninitializedApp(), libtailscale.AppContext, ViewModelStoreOwner {
     return org.json.JSONArray(keys).toString()
   }
 
+  @Volatile private var cachedEncryptedPrefs: SharedPreferences? = null
+
   @Throws(IOException::class, GeneralSecurityException::class)
   fun getEncryptedPrefs(): SharedPreferences {
-    val key = MasterKey.Builder(this).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build()
-    return EncryptedSharedPreferences.create(
-        this,
-        "secret_shared_prefs",
-        key,
-        EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-        EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
-    )
+    cachedEncryptedPrefs?.let {
+      return it
+    }
+    return synchronized(this) {
+      cachedEncryptedPrefs?.let {
+        return@synchronized it
+      }
+      val key = MasterKey.Builder(this).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build()
+      EncryptedSharedPreferences.create(
+              this,
+              "secret_shared_prefs",
+              key,
+              EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+              EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+          )
+          .also { cachedEncryptedPrefs = it }
+    }
   }
 
   fun getStoredDirectoryUri(): Uri? {
