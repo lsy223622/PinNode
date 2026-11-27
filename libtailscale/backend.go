@@ -435,19 +435,28 @@ func (b *backend) isConfigNonNilAndDifferent(rcfg *router.Config, dcfg *dns.OSCo
 func (a *App) closeVpnService(err error, b *backend) {
 	log.Printf("VPN update failed: %v", err)
 
+	netns.SetAndroidProtectFunc(nil)
+	if b.netstack != nil {
+		b.netstack.SetForwardSocketBinder(nil)
+	}
+
 	mp := new(ipn.MaskedPrefs)
 	mp.WantRunning = false
 	mp.WantRunningSet = true
 
-	if _, localApiErr := a.EditPrefs(*mp); localApiErr != nil {
-		log.Printf("localapi edit prefs error %v", localApiErr)
-	}
+	go func() {
+		if _, localApiErr := a.EditPrefs(*mp); localApiErr != nil {
+			log.Printf("localapi edit prefs error %v", localApiErr)
+		}
+	}()
 
 	if b.devices.Down() {
 		log.Printf("tunnel brought down on VPN service error: %v", err)
 	}
 	b.CloseTUNs()
 
-	vpnService.service.DisconnectVPN()
-	vpnService.service = nil
+	if vpnService.service != nil {
+		vpnService.service.DisconnectVPN()
+		vpnService.service = nil
+	}
 }
