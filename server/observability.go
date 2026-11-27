@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const adminEventBufferSize = 2048
@@ -124,6 +125,7 @@ func (h *adminEventHub) recentLogs(limit int) (logs []LogEvent, latest, oldest u
 	if limit > adminEventBufferSize {
 		limit = adminEventBufferSize
 	}
+	logs = make([]LogEvent, 0)
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	latest = h.next
@@ -192,9 +194,23 @@ func redactLogMessage(message string) string {
 		message = pattern.ReplaceAllString(message, "$1[REDACTED]")
 	}
 	if len(message) > 4096 {
-		message = message[:4096] + "…"
+		message = truncateUTF8(message, 4096) + "…"
 	}
 	return message
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 func inferLogLevel(message string) string {

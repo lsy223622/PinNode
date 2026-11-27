@@ -178,3 +178,10 @@ func TestSetDeviceRoutesEncodesEmptyArray(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestTailscaleClientAPIURLDoesNotCleanDotSegments(t *testing.T) {
+	client := NewTailscaleClient(Config{TailscaleBaseURL: "https://api.tailscale.com", TailscaleTailnet: "example.com"})
+	if got, want := client.apiURL("device", "..", "routes"), "https://api.tailscale.com/api/v2/device/../routes"; got != want {
+		t.Fatalf("apiURL=%q, want %q", got, want)
+	}
+}

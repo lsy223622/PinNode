@@ -8,6 +8,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -51,7 +52,10 @@ func main() {
 
 	ctx, stopSignal := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignal()
+	var backgroundWG sync.WaitGroup
+	backgroundWG.Add(1)
 	go func() {
+		defer backgroundWG.Done()
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
 		for {
@@ -64,7 +68,9 @@ func main() {
 		}
 	}()
 
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -73,6 +79,12 @@ func main() {
 
 	service.logger.Infof("server", "PinNode server listening on %s", config.ListenAddr)
 	if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		stopSignal()
+		<-shutdownDone
+		backgroundWG.Wait()
 		log.Fatal(err)
 	}
+	stopSignal()
+	<-shutdownDone
+	backgroundWG.Wait()
 }

@@ -69,7 +69,7 @@ func validateWiFiSubnetRoute(route, gatewayRoute string) error {
 }
 
 func validNodeID(id string) bool {
-	if len(id) == 0 || len(id) > 128 {
+	if len(id) == 0 || len(id) > 128 || id == "." || id == ".." {
 		return false
 	}
 	for _, r := range id {

@@ -101,3 +101,16 @@ func TestLogoutAtUsesEarliestConfiguredPolicy(t *testing.T) {
 		t.Fatalf("退出时间=%v，期望最早策略时间 %v", got, want)
 	}
 }
+
+func TestValidNodeIDRejectsTraversalSegments(t *testing.T) {
+	for _, invalid := range []string{"", ".", "..", "a/b", `a\b`, "bad id"} {
+		if validNodeID(invalid) {
+			t.Fatalf("非法 nodeId 未被拒绝: %q", invalid)
+		}
+	}
+	for _, valid := range []string{"node-test", "n1234567890", "node.1"} {
+		if !validNodeID(valid) {
+			t.Fatalf("合法 nodeId 被拒绝: %q", valid)
+		}
+	}
+}

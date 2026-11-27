@@ -34,7 +34,9 @@ func (s *Service) handleAdminSessionStop(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusNotFound, "session_not_found", "会话不存在")
 		return
 	}
-	status, responseStatus, startErr, cleanupErr := s.stopSessionResult(r.Context(), parts[0], "admin_stop")
+	stopCtx, cancelStop := detachedTimeoutContext(r.Context(), 30*time.Second)
+	defer cancelStop()
+	status, responseStatus, startErr, cleanupErr := s.stopSessionResult(stopCtx, parts[0], "admin_stop")
 	if startErr != nil {
 		s.logger.Errorf("cleanup", "管理员开始清理会话失败: sessionRef=%s error=%s", diagnosticIdentifier(parts[0]), safeDiagnosticError(startErr))
 		writeError(w, http.StatusInternalServerError, "session_cleanup_start_failed", "开始清理会话失败")
@@ -110,6 +112,10 @@ func (s *Service) handleAdminSessionConfig(w http.ResponseWriter, r *http.Reques
 	config = policy.Config
 	if session.Status == SessionActive && config.TailscaleIP != session.Config.TailscaleIP {
 		writeError(w, http.StatusConflict, "active_tailscale_ip_change_unsupported", "活动会话不支持修改或清空 tailscaleIp")
+		return
+	}
+	if config.AutoGatewayRoute && strings.TrimSpace(session.Route) == "" {
+		writeError(w, http.StatusConflict, "session_route_context_missing", "该历史会话缺少原始 Wi-Fi 网关信息，无法安全重算路由")
 		return
 	}
 	if config.AutoWiFiSubnetRoute && strings.TrimSpace(session.WiFiSubnetRoute) == "" {
@@ -202,11 +208,13 @@ func (s *Service) handleAdminSessionConfig(w http.ResponseWriter, r *http.Reques
 		}
 		if err := s.tailscale.SetDeviceRoutes(r.Context(), accessToken, session.DeviceID, policy.Routes); err != nil {
 			s.logger.Errorf("tailscale", "更新活动会话路由失败: sessionRef=%s nodeRef=%s error=%s", diagnosticIdentifier(session.ID), diagnosticIdentifier(session.DeviceID), safeDiagnosticError(err))
-			if restoreErr := s.restoreSessionRoutesWithToken(r.Context(), accessToken, session); restoreErr == nil {
+			restoreCtx, cancelRestore := detachedTimeoutContext(r.Context(), 20*time.Second)
+			if restoreErr := s.restoreSessionRoutesWithToken(restoreCtx, accessToken, session); restoreErr == nil {
 				s.clearSessionRouteReconcile(session.ID)
 			} else {
 				s.logger.Errorf("tailscale", "路由更新失败后恢复旧路由失败: sessionRef=%s nodeRef=%s error=%s", diagnosticIdentifier(session.ID), diagnosticIdentifier(session.DeviceID), safeDiagnosticError(restoreErr))
 			}
+			cancelRestore()
 			writeError(w, http.StatusBadGateway, "tailscale_route_update_failed", "Tailscale 控制面路由更新失败，请稍后重试")
 			return
 		}
@@ -218,11 +226,13 @@ func (s *Service) handleAdminSessionConfig(w http.ResponseWriter, r *http.Reques
 	)
 	if err != nil {
 		if routesUpdated {
-			if restoreErr := s.restoreSessionRoutes(r.Context(), session); restoreErr == nil {
+			restoreCtx, cancelRestore := detachedTimeoutContext(r.Context(), 20*time.Second)
+			if restoreErr := s.restoreSessionRoutes(restoreCtx, session); restoreErr == nil {
 				s.clearSessionRouteReconcile(session.ID)
 			} else {
 				s.logger.Errorf("tailscale", "保存配置失败后恢复旧路由失败: sessionRef=%s nodeRef=%s error=%s", diagnosticIdentifier(session.ID), diagnosticIdentifier(session.DeviceID), safeDiagnosticError(restoreErr))
 			}
+			cancelRestore()
 		}
 		s.logger.Errorf("session", "保存管理员配置失败: sessionRef=%s error=%s", diagnosticIdentifier(session.ID), safeDiagnosticError(err))
 		writeError(w, http.StatusInternalServerError, "session_config_update_failed", "保存会话配置失败")
@@ -230,11 +240,13 @@ func (s *Service) handleAdminSessionConfig(w http.ResponseWriter, r *http.Reques
 	}
 	if !updated {
 		if routesUpdated {
-			if restoreErr := s.restoreSessionRoutes(r.Context(), session); restoreErr == nil {
+			restoreCtx, cancelRestore := detachedTimeoutContext(r.Context(), 20*time.Second)
+			if restoreErr := s.restoreSessionRoutes(restoreCtx, session); restoreErr == nil {
 				s.clearSessionRouteReconcile(session.ID)
 			} else {
 				s.logger.Errorf("tailscale", "revision 冲突后恢复旧路由失败: sessionRef=%s nodeRef=%s error=%s", diagnosticIdentifier(session.ID), diagnosticIdentifier(session.DeviceID), safeDiagnosticError(restoreErr))
 			}
+			cancelRestore()
 		}
 		current, found, readErr := s.store.GetSession(session.ID)
 		if readErr == nil && found {
@@ -322,6 +334,9 @@ func sessionApplyState(session Session) string {
 }
 
 func routeContextAvailable(session Session) bool {
+	if session.Config.AutoGatewayRoute && strings.TrimSpace(session.Route) == "" {
+		return false
+	}
 	if session.Config.AutoWiFiSubnetRoute && strings.TrimSpace(session.WiFiSubnetRoute) == "" {
 		return false
 	}

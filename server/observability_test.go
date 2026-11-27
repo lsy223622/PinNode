@@ -110,3 +110,30 @@ func TestAdminEventHubDoesNotDeliverOtherKindsToSubscriber(t *testing.T) {
 		t.Fatal("日志订阅没有收到日志事件")
 	}
 }
+
+func TestRecentLogsEmptySliceAndTruncateUTF8(t *testing.T) {
+	hub := newAdminEventHub()
+	logs, _, _ := hub.recentLogs(10)
+	if logs == nil || len(logs) != 0 {
+		t.Fatalf("空日志列表应是非 nil 空切片: %#v", logs)
+	}
+	// 1500 个中文字符（4500 字节）按 4096 字节截断后不应破坏 UTF-8 编码边界
+	longMsg := ""
+	for range 1500 {
+		longMsg += "中"
+	}
+	redacted := redactLogMessage(longMsg)
+	if len(redacted) == 0 || redacted[len(redacted)-len("…"):] != "…" {
+		t.Fatalf("长日志未正确截断: len=%d", len(redacted))
+	}
+	for i := 0; i < len(redacted); {
+		if redacted[i] < 0x80 {
+			i++
+			continue
+		}
+		if i+3 > len(redacted) || redacted[i]&0xF0 != 0xE0 {
+			t.Fatalf("截断后出现非法 UTF-8 字节序列 at %d", i)
+		}
+		i += 3
+	}
+}

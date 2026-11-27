@@ -230,6 +230,16 @@ func (s *Service) consoleDevice(r *http.Request, session Session) (*Device, erro
 
 func (s *Service) cacheConsoleDevice(cacheKey string, device Device, err error, fetchedAt time.Time) {
 	s.consoleDeviceMu.Lock()
+	for key, entry := range s.consoleDeviceCache {
+		if !fetchedAt.Before(entry.fetchedAt.Add(consoleDeviceCacheTTL)) {
+			delete(s.consoleDeviceCache, key)
+		}
+	}
+	if len(s.consoleDeviceCache) >= 1024 {
+		if _, exists := s.consoleDeviceCache[cacheKey]; !exists {
+			clear(s.consoleDeviceCache)
+		}
+	}
 	s.consoleDeviceCache[cacheKey] = cachedConsoleDevice{device: device, err: err, fetchedAt: fetchedAt}
 	s.consoleDeviceMu.Unlock()
 }
@@ -550,7 +560,7 @@ func (s *Service) handleSessionLogs(w http.ResponseWriter, r *http.Request, sess
 		writeError(w, http.StatusBadRequest, "client_logs_invalid", "一次最多上传 32 条日志")
 		return
 	}
-	accepted := 0
+	events := make([]LogEvent, 0, len(request.Logs))
 	for _, entry := range request.Logs {
 		level := strings.ToUpper(strings.TrimSpace(entry.Level))
 		if level == "VERBOSE" {
@@ -573,7 +583,7 @@ func (s *Service) handleSessionLogs(w http.ResponseWriter, r *http.Request, sess
 			writeError(w, http.StatusBadRequest, "client_logs_invalid", "客户端日志时间戳无效")
 			return
 		}
-		s.events.publishLog(LogEvent{
+		events = append(events, LogEvent{
 			Timestamp: stamp.UTC().Format(time.RFC3339Nano),
 			Level:     level,
 			Source:    "client",
@@ -582,9 +592,11 @@ func (s *Service) handleSessionLogs(w http.ResponseWriter, r *http.Request, sess
 			SessionID: session.ID,
 			NodeID:    session.DeviceID,
 		})
-		accepted++
 	}
-	writeJSON(w, http.StatusOK, map[string]int{"accepted": accepted})
+	for _, event := range events {
+		s.events.publishLog(event)
+	}
+	writeJSON(w, http.StatusOK, map[string]int{"accepted": len(events)})
 }
 
 func validLogLevel(level string) bool {

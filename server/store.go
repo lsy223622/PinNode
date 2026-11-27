@@ -479,7 +479,6 @@ func (s *Store) PutAdminSession(session AdminSession) error {
 }
 
 func (s *Store) GetAdminSession(tokenHash string, now time.Time) (AdminSession, bool, error) {
-	_, _ = s.db.Exec(`DELETE FROM admin_sessions WHERE expires_at <= ?`, toMillis(now))
 	var session AdminSession
 	var createdAt, expiresAt int64
 	err := s.db.QueryRow(
@@ -503,6 +502,11 @@ func (s *Store) GetAdminSession(tokenHash string, now time.Time) (AdminSession, 
 
 func (s *Store) DeleteAdminSession(tokenHash string) error {
 	_, err := s.db.Exec(`DELETE FROM admin_sessions WHERE token_hash = ?`, tokenHash)
+	return err
+}
+
+func (s *Store) DeleteExpiredAdminSessions(now time.Time) error {
+	_, err := s.db.Exec(`DELETE FROM admin_sessions WHERE expires_at <= ?`, toMillis(now))
 	return err
 }
 
@@ -1464,10 +1468,7 @@ func sanitizeCleanupError(err error) string {
 	if errors.As(err, &summary) {
 		value := strings.TrimSpace(summary.value)
 		if value != "" {
-			if len(value) > 512 {
-				return value[:512]
-			}
-			return value
+			return truncateUTF8(value, 512)
 		}
 	}
 	var apiErr *HTTPError

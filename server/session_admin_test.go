@@ -317,3 +317,27 @@ func TestRouteReconcileRestoresDatabaseRoutesAfterRecovery(t *testing.T) {
 		t.Fatalf("路由恢复没有回到数据库权威值: %v", got)
 	}
 }
+
+func TestAdminSessionConfigRejectsMissingAutoGatewayRouteContext(t *testing.T) {
+	store := NewStore()
+	defer store.Close()
+	service := NewService(testServiceConfig(), store, &fakeTailscale{}, nil)
+	authentication, credentialID := installTestAdminAndCredential(t, service, store)
+	code := createConfiguredPairingCode(
+		t, service, authentication, credentialID,
+		`{"networkMode":"default","autoGatewayRoute":false}`,
+	)
+	started := startAdminTestSession(t, service, code, "")
+
+	response := httptest.NewRecorder()
+	service.Handler().ServeHTTP(response, adminPatchRequest(
+		started.ID,
+		`{"expectedRevision":1,"config":{"subnetRouter":true,"autoGatewayRoute":true}}`,
+		authentication,
+		true,
+	))
+	if response.Code != http.StatusConflict ||
+		!strings.Contains(response.Body.String(), `"code":"session_route_context_missing"`) {
+		t.Fatalf("缺少网关上下文未返回 409 session_route_context_missing: %d %s", response.Code, response.Body.String())
+	}
+}

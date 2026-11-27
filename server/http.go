@@ -477,7 +477,9 @@ func (s *Service) handleStartSession(w http.ResponseWriter, r *http.Request) {
 	}
 	sessionToken, tokenHash, err := newSecretToken()
 	if err != nil {
-		_ = s.tailscale.DeleteAuthKey(r.Context(), accessToken, authKey.ID)
+		rollbackCtx, cancelRollback := detachedTimeoutContext(r.Context(), 20*time.Second)
+		_ = s.tailscale.DeleteAuthKey(rollbackCtx, accessToken, authKey.ID)
+		cancelRollback()
 		writeError(w, http.StatusInternalServerError, "session_create_failed", "创建会话失败")
 		return
 	}
@@ -518,13 +520,17 @@ func (s *Service) handleStartSession(w http.ResponseWriter, r *http.Request) {
 	}
 	encodedResponse, err := json.Marshal(response)
 	if err != nil {
-		_ = s.tailscale.DeleteAuthKey(r.Context(), accessToken, authKey.ID)
+		rollbackCtx, cancelRollback := detachedTimeoutContext(r.Context(), 20*time.Second)
+		_ = s.tailscale.DeleteAuthKey(rollbackCtx, accessToken, authKey.ID)
+		cancelRollback()
 		writeError(w, http.StatusInternalServerError, "session_create_failed", "创建会话失败")
 		return
 	}
 	responseCipher, err := s.cipher.Seal("session-start:"+idempotencyKeyHash, string(encodedResponse))
 	if err != nil {
-		_ = s.tailscale.DeleteAuthKey(r.Context(), accessToken, authKey.ID)
+		rollbackCtx, cancelRollback := detachedTimeoutContext(r.Context(), 20*time.Second)
+		_ = s.tailscale.DeleteAuthKey(rollbackCtx, accessToken, authKey.ID)
+		cancelRollback()
 		writeError(w, http.StatusInternalServerError, "session_create_failed", "创建会话失败")
 		return
 	}
@@ -533,7 +539,9 @@ func (s *Service) handleStartSession(w http.ResponseWriter, r *http.Request) {
 		session.ProvisioningDeadline,
 	)
 	if err != nil || !created {
-		_ = s.tailscale.DeleteAuthKey(r.Context(), accessToken, authKey.ID)
+		rollbackCtx, cancelRollback := detachedTimeoutContext(r.Context(), 20*time.Second)
+		_ = s.tailscale.DeleteAuthKey(rollbackCtx, accessToken, authKey.ID)
+		cancelRollback()
 		if err != nil {
 			s.logger.Errorf("session", "保存会话失败: error=%s", safeDiagnosticError(err))
 			writeError(w, http.StatusInternalServerError, "session_create_failed", "创建会话失败")
@@ -585,7 +593,7 @@ func (s *Service) handleSession(w http.ResponseWriter, r *http.Request) {
 		s.handleAdminSessionConfig(w, r, sessionID)
 		return
 	}
-	if !s.allowRate(w, "session-auth:"+credentialFingerprint(bearerToken(r)), 300, 5*time.Minute) {
+	if !s.allowRate(w, "session-auth:"+sessionID+":"+clientAddress(r, s.config.TrustedProxyCIDRs), 300, 5*time.Minute) {
 		return
 	}
 	s.sessionMu.Lock()
@@ -635,7 +643,9 @@ func (s *Service) handleSession(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "方法不支持")
 			return
 		}
-		s.stopSession(w, r.Context(), session.ID)
+		stopCtx, cancelStop := detachedTimeoutContext(r.Context(), 30*time.Second)
+		defer cancelStop()
+		s.stopSession(w, stopCtx, session.ID)
 	default:
 		writeError(w, http.StatusNotFound, "session_operation_not_found", "会话操作不存在")
 	}
@@ -1025,6 +1035,9 @@ func isHTTPStatus(err error, status int) bool {
 }
 
 func (s *Service) ReapOnce(ctx context.Context, now time.Time) {
+	if err := s.store.DeleteExpiredAdminSessions(now); err != nil {
+		s.logger.Errorf("auth", "清理过期管理员会话失败: error=%s", safeDiagnosticError(err))
+	}
 	s.reconcilePendingRoutes(ctx)
 	sessions, err := s.store.ReapableSessions(now)
 	if err != nil {
@@ -1263,4 +1276,11 @@ func base64RawURLDecode(value string) ([]byte, error) {
 func sha256Bytes(value []byte) string {
 	hash := sha256.Sum256(value)
 	return hex.EncodeToString(hash[:])
+}
+
+func detachedTimeoutContext(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	return context.WithTimeout(context.WithoutCancel(parent), timeout)
 }

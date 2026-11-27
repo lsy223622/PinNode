@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"path"
 	"strings"
 	"time"
 )
@@ -250,7 +249,7 @@ func (c *TailscaleClient) apiURL(parts ...string) string {
 	for _, part := range all {
 		escaped = append(escaped, url.PathEscape(part))
 	}
-	return c.baseURL + "/" + path.Join(escaped...)
+	return c.baseURL + "/" + strings.Join(escaped, "/")
 }
 
 func (c *TailscaleClient) tailnetURL(parts ...string) string {
@@ -259,5 +258,5 @@ func (c *TailscaleClient) tailnetURL(parts ...string) string {
 	for _, part := range all {
 		escaped = append(escaped, url.PathEscape(part))
 	}
-	return c.baseURL + "/" + path.Join(escaped...)
+	return c.baseURL + "/" + strings.Join(escaped, "/")
 }
