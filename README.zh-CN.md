@@ -34,6 +34,21 @@
   <a href="#文档导航">文档导航</a>
 </p>
 
+<p align="center">
+  <img src="docs/screenshots/android-pairing.png" alt="PinNode Android 六位 PIN 配对界面" width="260">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="docs/screenshots/android-connected.png" alt="PinNode Android 已连接救援节点状态页" width="260">
+</p>
+<p align="center">
+  <sub>Android 客户端：6 位 PIN 一次性配对 &nbsp;·&nbsp; 双网络救援节点状态（Tailscale 走移动数据，LAN 走 Wi-Fi）</sub>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/server-console.png" alt="PinNode 服务端 Console 管理控制台" width="720">
+</p>
+<p align="center">
+  <sub>PinNode 服务端控制台：待兑换授权码、活动节点健康快照与实时路由状态</sub>
+</p>
+
 ---
 
 ## 为什么做 PinNode？

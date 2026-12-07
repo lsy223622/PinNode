@@ -34,6 +34,21 @@ English | [简体中文](README.zh-CN.md)
   <a href="#documentation">Docs</a>
 </p>
 
+<p align="center">
+  <img src="docs/screenshots/android-pairing.png" alt="PinNode Android 6-digit PIN pairing screen" width="260">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="docs/screenshots/android-connected.png" alt="PinNode Android connected rescue jump box status" width="260">
+</p>
+<p align="center">
+  <sub>Android client: 6-digit PIN pairing &nbsp;·&nbsp; Dual-network jump box status (Tailscale over cellular, LAN over Wi-Fi)</sub>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/server-console.png" alt="PinNode Server Admin Console showing pending PIN and active jump box" width="720">
+</p>
+<p align="center">
+  <sub>PinNode Server Console: pending one-time PINs, active node health, and real-time route state</sub>
+</p>
+
 ---
 
 ## Why PinNode?
